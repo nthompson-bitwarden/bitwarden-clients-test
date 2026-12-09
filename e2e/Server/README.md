@@ -101,6 +101,9 @@ On any `up`, optional environment variables are:
 
 - `E2E_FEATURE_FLAGS`: JSON object of feature flag overrides written to `.state/flags.env`
   as `Features__FlagValues__<key>=<value>` for `bitwarden/lite` (e.g. `{"autofill-v2": true}`).
+  Any non-blank value overrides all feature flag states (pass `{}` for all flags off).
+- `E2E_FEATURE_FLAGS_URL`: optional config endpoint (e.g. `https://vault.bitwarden.com/api/config`)
+  used to populate `.state/flags.env` from its `featureStates` when `E2E_FEATURE_FLAGS` is blank.
 - `E2E_SKIP_BUILD`: set to `1` to skip `prepare-source` and `docker compose build` when
   a prebuilt `seeder-api` image is already loaded locally (used in CI with Buildx caching).
 

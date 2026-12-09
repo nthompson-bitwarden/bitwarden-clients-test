@@ -68,6 +68,25 @@ class StartupTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.configure()
 
+    def test_remote_feature_flags_used_when_flags_blank_and_overridden_when_provided(self):
+        os.environ["E2E_FEATURE_FLAGS_URL"] = "https://vault.bitwarden.com/api/config"
+        with patch.object(configure, "fetch_remote_feature_flags",
+                          return_value={"remote-a": True, "remote-b": 5}) as fetch, \
+                redirect_stdout(io.StringIO()):
+            self.configure()
+        fetch.assert_called_once_with("https://vault.bitwarden.com/api/config")
+        self.assertEqual(
+            (self.state / "flags.env").read_text(),
+            "Features__FlagValues__remote-a=true\n"
+            "Features__FlagValues__remote-b=5\n",
+        )
+
+        os.environ["E2E_FEATURE_FLAGS"] = "{}"
+        with patch.object(configure, "fetch_remote_feature_flags") as fetch:
+            self.configure()
+        fetch.assert_not_called()
+        self.assertEqual((self.state / "flags.env").read_text(), "")
+
     def test_persisted_configuration_is_validated(self):
         self.configure()
         settings_path = self.state / "settings.json"

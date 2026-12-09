@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import secrets
 import sys
+import urllib.request
 import uuid
 
 DEFAULT_LITE_IMAGE = (
@@ -20,14 +21,46 @@ def write_env(path, values):
     path.chmod(0o600)
 
 
-def write_flags_env(path, raw_json):
-    if not raw_json or not raw_json.strip():
+def read_web_client_version():
+    package_json = Path(__file__).resolve().parents[2] / "apps" / "web" / "package.json"
+    if not package_json.is_file():
+        return None
+    try:
+        version = json.loads(package_json.read_text()).get("version")
+        return version if isinstance(version, str) and version.strip() else None
+    except (OSError, ValueError):
+        return None
+
+
+def fetch_remote_feature_flags(url):
+    headers = {
+        "bitwarden-client-name": "web",
+        "device-type": "9",
+    }
+    version = read_web_client_version()
+    if version:
+        headers["bitwarden-client-version"] = version
+    request = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(request, timeout=30) as response:
+        payload = json.loads(response.read())
+    feature_states = payload.get("featureStates")
+    if not isinstance(feature_states, dict):
+        raise ValueError(f"Remote config at {url} did not return a featureStates object")
+    return feature_states
+
+
+def write_flags_env(path, raw_json, remote_url=""):
+    if raw_json and raw_json.strip():
+        parsed = json.loads(raw_json)
+        if not isinstance(parsed, dict):
+            raise ValueError("E2E_FEATURE_FLAGS must be a JSON object")
+    elif remote_url and remote_url.strip():
+        parsed = fetch_remote_feature_flags(remote_url.strip())
+        print(f"Loaded {len(parsed)} feature flag(s) from {remote_url.strip()}.", flush=True)
+    else:
         path.write_text("")
         path.chmod(0o600)
         return
-    parsed = json.loads(raw_json)
-    if not isinstance(parsed, dict):
-        raise ValueError("E2E_FEATURE_FLAGS must be a JSON object")
     lines = []
     for key, value in parsed.items():
         if not isinstance(key, str) or not key.strip() or any(c in key for c in "=\r\n"):
@@ -140,7 +173,11 @@ def configure(state):
 
     write_env(state / "lite.env", lite)
     write_env(state / "server.env", seeder)
-    write_flags_env(state / "flags.env", os.environ.get("E2E_FEATURE_FLAGS", ""))
+    write_flags_env(
+        state / "flags.env",
+        os.environ.get("E2E_FEATURE_FLAGS", ""),
+        os.environ.get("E2E_FEATURE_FLAGS_URL", ""),
+    )
     write_env(state / "compose.env", {key: value for key, value in settings.items() if key.startswith("E2E_")})
     manifest = {
         "serverUrl": url,
