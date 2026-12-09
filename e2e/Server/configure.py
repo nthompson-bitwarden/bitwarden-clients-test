@@ -154,6 +154,8 @@ def configure(state):
         "globalSettings__fido2__origins__3": "chrome-extension://hccnnhgbibccigepcmlgppchkpfdophk/",
         "globalSettings__fido2__origins__4": "chrome-extension://jbkfoedolllekgbhcbcoahefnbanhhlh/",
         "globalSettings__fido2__origins__5": "chrome-extension://ccnckbpmaceehanjmeomladnmlffdjgn/",
+        # Deterministic test-only extension ID derived from e2e/Browser/BrowserExtension.cs.
+        "globalSettings__fido2__origins__6": "chrome-extension://ndcjdkoblkmjmnapkmbolgcmphehfkao/",
     }
     seeder = {
         **shared,

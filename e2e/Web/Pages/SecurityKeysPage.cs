@@ -23,6 +23,7 @@ public sealed class SecurityKeysPage(Page page)
         await page.GetByRole("link", "Keys").ClickAsync();
         await EncryptionSettings.WaitForAsync();
         await Iterations.WaitForAsync();
+        await SelectedAlgorithm.WaitForAsync();
     }
 
     public Task ViewApiKeyAsync() => page.GetByRole("button", "View API key").ClickAsync();

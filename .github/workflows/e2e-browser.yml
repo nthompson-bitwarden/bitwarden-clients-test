@@ -1,0 +1,162 @@
+name: E2E Browser Tests
+run-name: E2E Browser (${{ inputs.BROWSER }}, ${{ inputs.CLIENTS_BRANCH || github.ref_name }}) by @${{ github.actor }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      CLIENTS_BRANCH:
+        description: "Optional upstream bitwarden/clients branch or ref (e.g. rc). Leave empty to test this repo's checked-out branch."
+        required: false
+        default: ""
+        type: string
+      BROWSER:
+        description: "Browser to run Browser Extension E2E tests against"
+        required: true
+        default: "chrome"
+        type: choice
+        options:
+          - chrome
+          - firefox
+      TEST_FILTER:
+        description: "dotnet test --filter expression"
+        required: false
+        default: "FullyQualifiedName~e2e.Browser.Tests"
+        type: string
+      FEATURE_FLAGS:
+        description: 'JSON object of feature flags for bitwarden/lite (e.g. {"flag-name": true}). Leave blank to match https://vault.bitwarden.com/api/config; any input overrides the states of all feature flags (pass {} for all flags off).'
+        required: false
+        default: ""
+        type: string
+
+jobs:
+  browser-e2e:
+    name: Browser E2E (${{ inputs.BROWSER }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Overlay upstream bitwarden/clients ref
+        if: inputs.CLIENTS_BRANCH != ''
+        env:
+          CLIENTS_BRANCH: ${{ inputs.CLIENTS_BRANCH }}
+        run: |
+          PRESERVED="$RUNNER_TEMP/preserved-e2e"
+          rm -rf "$PRESERVED"
+          mkdir -p "$PRESERVED"
+          cp -a e2e "$PRESERVED/e2e"
+          cp -a .github "$PRESERVED/.github"
+
+          git fetch --depth=1 https://github.com/bitwarden/clients.git "$CLIENTS_BRANCH"
+          git reset --hard FETCH_HEAD
+          git clean -fdx
+
+          rm -rf e2e .github
+          cp -a "$PRESERVED/e2e" e2e
+          cp -a "$PRESERVED/.github" .github
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: "package-lock.json"
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+          cache: true
+          cache-dependency-path: "e2e/e2e.csproj"
+
+      - name: Verify Chrome
+        if: inputs.BROWSER == 'chrome'
+        run: google-chrome --version
+
+      - name: Setup Firefox
+        if: inputs.BROWSER == 'firefox'
+        run: |
+          if ! command -v firefox >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends firefox
+          fi
+          firefox --version
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Prepare pinned server source
+        run: ./e2e/Server/server.sh prepare-source
+
+      - name: Build Seeder API image
+        uses: docker/build-push-action@v6
+        with:
+          context: e2e/Server/.state/server
+          file: e2e/Server/SeederApi.Dockerfile
+          tags: bitwarden-e2e-seeder-api:local
+          load: true
+          cache-from: type=gha,scope=seeder-api
+          cache-to: type=gha,mode=max,scope=seeder-api
+
+      - name: Start backend server
+        env:
+          E2E_SKIP_BUILD: "1"
+          E2E_FEATURE_FLAGS: ${{ inputs.FEATURE_FLAGS }}
+          E2E_FEATURE_FLAGS_URL: "https://vault.bitwarden.com/api/config"
+        run: ./e2e/Server/server.sh up
+
+      - name: Install client dependencies
+        run: npm ci
+
+      - name: Build browser extension
+        run: ./e2e/Browser/build.sh "${{ inputs.BROWSER }}"
+
+      - name: Ensure Xvfb
+        run: |
+          if ! command -v xvfb-run >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends xvfb xauth
+          fi
+
+      - name: Run Dramaturge Browser E2E tests
+        env:
+          E2E_BROWSER_HEADLESS: "false"
+          E2E_BROWSER_BROWSER: ${{ inputs.BROWSER }}
+          TEST_FILTER: ${{ inputs.TEST_FILTER || 'FullyQualifiedName~e2e.Browser.Tests' }}
+        run: |
+          xvfb-run --auto-servernum dotnet test e2e/e2e.csproj \
+            --filter "$TEST_FILTER" \
+            --logger "trx;LogFileName=e2e-browser.trx" \
+            --results-directory e2e/TestResults/ci
+
+      - name: Collect server logs
+        if: always()
+        run: |
+          mkdir -p e2e/TestResults/ci
+          if [ -f e2e/Server/.state/compose.env ]; then
+            docker compose \
+              --project-name bitwarden-e2e \
+              --env-file e2e/Server/.state/compose.env \
+              --file e2e/Server/compose.yml \
+              logs --no-color > e2e/TestResults/ci/server.log || true
+          fi
+
+      - name: Update job summary
+        if: always()
+        run: python3 e2e/scripts/trx-summary.py e2e/TestResults/ci/e2e-browser.trx >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload results as artifact
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: e2e-browser-results-${{ inputs.BROWSER }}
+          path: |
+            e2e/TestResults/ci
+            e2e/TestResults/Dramaturge
+            e2e/Server/.state/flags.env
+          if-no-files-found: ignore

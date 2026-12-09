@@ -15,7 +15,8 @@ public sealed class SetupFixture
     [OneTimeSetUp]
     public void Configure()
     {
-        Settings = ClientLaunchSettings.Read("BROWSER", browser: BrowserKind.Chrome, headless: true);
+        // Chrome's --headless=new stalls MV3 chrome.runtime.connect port delivery; use headed mode (with xvfb-run on headless Linux).
+        Settings = ClientLaunchSettings.Read("BROWSER", browser: BrowserKind.Chrome, headless: false);
         if (Settings.Browser is not (BrowserKind.Chrome or BrowserKind.Edge or BrowserKind.Firefox))
             throw new InvalidOperationException("Extension tests support Chrome, Edge, and Firefox.");
     }

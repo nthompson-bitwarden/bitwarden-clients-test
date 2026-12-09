@@ -117,9 +117,12 @@ per-test `Account.Email` / `Account.Password`. Web inherits Dramaturge NUnit's `
 Browser and Desktop inherit the shared `e2e.BaseTest`. Client base classes make fixtures parallelizable and create an instance per test case.
 Keep mutable state isolated per test; the runtime synchronizes shared build preparation.
 
-For Browser and Desktop, the runtime verifies temporary Seeder API provisioning, password login, vault sync, and cleanup.
-If that check fails or the server manifest is missing, it runs `Server/server.sh up`
-and waits for temporary provisioning verification to finish. Each of those client builds runs once per test process.
+For Browser, start the local backend (`./e2e/Server/server.sh up`) and build the target
+extension (`./e2e/Browser/build.sh [browser]`) before running tests, matching Web's manual
+startup/build model. For Desktop, the runtime verifies temporary Seeder API provisioning,
+password login, vault sync, and cleanup; if that check fails or the server manifest is
+missing, it runs `Server/server.sh up` and waits for verification to finish, and builds
+Desktop once per test process.
 
 - **Web:** reads the existing service manifest, provisions a per-test Seeder API account, and navigates to the manually
   started Web server. Dramaturge `PageTest` opens an isolated browser
@@ -130,10 +133,10 @@ and waits for temporary provisioning verification to finish. Each of those clien
   extension setup, welcome/upgrade dialogs, vault onboarding, and the new-experience
   tour so authentication tests can reach the vault without unrelated prompts. The account ID
   comes from the current test's Seeder API response.
-- **Browser:** builds the selected Chrome, Edge, or Firefox extension, launches a fresh browser per test, installs
-  the unpacked extension through WebDriver BiDi, and opens its popup. `ExtensionId`
-  is available to derived tests. The test chooses `ServerUrl` in the client's
-  self-hosted environment selector before logging in.
+- **Browser:** reads the existing service manifest and pre-built extension in `apps/browser/build`, launches a fresh headed browser per test (use `xvfb-run` on headless Linux; Chrome `--headless=new` stalls MV3 `chrome.runtime.connect`), installs
+  the extension through WebDriver BiDi (staging Chromium builds under `e2e/TestResults/browser-extension/` with a test-only manifest key for deterministic FIDO2 origin allowlisting),
+  and opens its popup with `?uilocation=popout`. `ExtensionId` is available to derived tests.
+  During setup, `BrowserTestState` pre-configures the Self-hosted `ServerUrl` and dismisses first-run onboarding and encrypted-migration prompts in extension storage before opening the login view.
 - **Desktop:** builds the native module and Electron bundles, launches the built
   Electron app with a fresh `BITWARDEN_APPDATA_DIR` and dynamic DevTools port per
   test, and attaches Dramaturge to the actual main window. Choose `ServerUrl` in
@@ -158,7 +161,7 @@ defaults. Environment variables override those defaults independently:
 | Client  | Browser override      | Headless override      | Defaults                             |
 | ------- | --------------------- | ---------------------- | ------------------------------------ |
 | Web     | `E2E_WEB_BROWSER`     | `E2E_WEB_HEADLESS`     | Chrome, headed                       |
-| Browser | `E2E_BROWSER_BROWSER` | `E2E_BROWSER_HEADLESS` | Chrome, headless                     |
+| Browser | `E2E_BROWSER_BROWSER` | `E2E_BROWSER_HEADLESS` | Chrome, headed                       |
 | Desktop | `E2E_DESKTOP_BROWSER` | `E2E_DESKTOP_HEADLESS` | Electron/Chromium (`chrome`), headed |
 
 Browser values are `chrome`, `firefox`, `edge`, or `safari` for Web (subject to
