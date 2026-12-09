@@ -27,34 +27,46 @@ class StartupTests(unittest.TestCase):
         self.lifecycle = server.Server(Path(server.__file__).parent, self.state, "isolated-test")
 
     def configure(self):
-        # Exercise configuration without a host OpenSSL dependency in unit tests.
-        def certificate(arguments, **kwargs):
-            if "-export" in arguments:
-                (self.state / "identity" / "identity.pfx").write_bytes(b"test certificate")
-            elif "-keyout" in arguments:
-                (self.state / "identity" / "identity.key").write_bytes(b"test key")
-        with patch.object(configure.subprocess, "run", side_effect=certificate):
-            configure.configure(self.state)
+        configure.configure(self.state)
 
     def test_fresh_configuration_is_private_and_only_writes_candidate_manifest(self):
         self.configure()
         self.assertFalse(self.lifecycle.manifest.exists())
         self.assertTrue(self.lifecycle.candidate.exists())
         self.assertEqual(self.state.stat().st_mode & 0o777, 0o700)
-        for name in ["settings.json", "server.env", "compose.env", "test-environment.pending.json"]:
+        for name in ["settings.json", "lite.env", "server.env", "flags.env", "compose.env", "test-environment.pending.json"]:
             self.assertEqual((self.state / name).stat().st_mode & 0o777, 0o600)
-        self.assertFalse((self.state / "identity/identity.key").exists())
+        self.assertIn("globalSettings__dataProtection__directory='/etc/bitwarden/data-protection'",
+                      (self.state / "server.env").read_text())
+        self.assertIn("globalSettings__postgreSql__connectionString=",
+                      (self.state / "server.env").read_text())
+        self.assertIn("BW_DB_PROVIDER='postgresql'", (self.state / "lite.env").read_text())
+        self.assertIn("BW_INSTALLATION_ID=", (self.state / "lite.env").read_text())
+        self.assertNotIn("globalSettings__installation__id", (self.state / "lite.env").read_text())
 
-    def test_repeated_configuration_preserves_credentials_and_certificate(self):
+    def test_repeated_configuration_preserves_credentials(self):
         self.configure()
         settings = (self.state / "settings.json").read_bytes()
-        certificate = (self.state / "identity/identity.pfx").read_bytes()
         os.environ["E2E_SERVER_PORT"] = "29999"
-        with patch.object(configure.subprocess, "run") as openssl:
-            configure.configure(self.state)
-        openssl.assert_not_called()
+        configure.configure(self.state)
         self.assertEqual((self.state / "settings.json").read_bytes(), settings)
-        self.assertEqual((self.state / "identity/identity.pfx").read_bytes(), certificate)
+
+    def test_feature_flags_env_is_written_and_validated(self):
+        os.environ["E2E_FEATURE_FLAGS"] = '{"autofill-v2": true, "flag-off": false, "retries": 3}'
+        self.configure()
+        flags = (self.state / "flags.env").read_text()
+        self.assertEqual(
+            flags,
+            "Features__FlagValues__autofill-v2=true\n"
+            "Features__FlagValues__flag-off=false\n"
+            "Features__FlagValues__retries=3\n",
+        )
+        os.environ["E2E_FEATURE_FLAGS"] = "[]"
+        with self.assertRaises(ValueError):
+            self.configure()
+        os.environ["E2E_FEATURE_FLAGS"] = "{bad json"
+        with self.assertRaises(ValueError):
+            self.configure()
 
     def test_persisted_configuration_is_validated(self):
         self.configure()
@@ -130,7 +142,7 @@ class StartupTests(unittest.TestCase):
             return subprocess.CompletedProcess(arguments, 0, stdout="test-revision\n")
         with patch.object(server, "run", side_effect=git), redirect_stdout(io.StringIO()):
             server.prepare_source(self.state)
-        self.assertTrue((self.state / "server/src/Api/Dockerfile").exists())
+        self.assertTrue((self.state / "server/util/SeederApi/SeederApi.csproj").exists())
         self.assertTrue((old_staging / "user-marker").exists())
 
     def test_failed_clone_removes_only_its_own_staging_directory(self):
@@ -154,7 +166,9 @@ class StartupTests(unittest.TestCase):
     def test_manifest_is_published_only_after_verification(self):
         self.configure()
         with patch.object(server, "configure"), patch.object(server, "prepare_source"), \
-                patch.object(self.lifecycle, "compose") as compose, patch.object(self.lifecycle, "build_images"):
+                patch.object(self.lifecycle, "compose") as compose, \
+                patch.object(self.lifecycle, "build_images"), \
+                patch.object(self.lifecycle, "wait_for_migrations") as wait_for_migrations:
             def verify(candidate):
                 self.assertEqual(candidate, self.lifecycle.candidate)
                 self.assertFalse(self.lifecycle.manifest.exists())
@@ -163,21 +177,50 @@ class StartupTests(unittest.TestCase):
         self.assertTrue(self.lifecycle.manifest.exists())
         self.assertFalse(self.lifecycle.candidate.exists())
         self.assertEqual(compose.call_count, 3)
+        self.assertEqual(wait_for_migrations.call_count, 1)
+
+    def test_skip_build_skips_prepare_source_and_build_images(self):
+        os.environ["E2E_SKIP_BUILD"] = "1"
+        self.configure()
+        with patch.object(server, "configure"), \
+                patch.object(server, "prepare_source") as prepare_source, \
+                patch.object(self.lifecycle, "compose") as compose, \
+                patch.object(self.lifecycle, "build_images") as build_images, \
+                patch.object(self.lifecycle, "wait_for_migrations"), \
+                patch.object(server, "verify"), redirect_stdout(io.StringIO()):
+            self.lifecycle.up()
+        prepare_source.assert_not_called()
+        build_images.assert_not_called()
+        self.assertEqual(compose.call_count, 3)
+
+    def test_wait_for_migrations_waits_for_two_matching_positive_counts(self):
+        responses = [
+            subprocess.CalledProcessError(1, ["docker"]),
+            subprocess.CompletedProcess([], 0, stdout="0\n"),
+            subprocess.CompletedProcess([], 0, stdout="42\n"),
+            subprocess.CompletedProcess([], 0, stdout="42\n"),
+        ]
+        with patch.object(self.lifecycle, "compose", side_effect=responses) as compose, \
+                patch.object(server.time, "sleep"), redirect_stdout(io.StringIO()):
+            self.lifecycle.wait_for_migrations(timeout=30)
+        self.assertEqual(compose.call_count, 4)
 
     def test_failed_build_health_or_verification_cannot_publish_readiness(self):
-        for stage in ["source", "config", "build", "health", "nginx", "verification"]:
+        for stage in ["source", "config", "build", "lite_health", "migrations", "seeder_health", "verification"]:
             with self.subTest(stage=stage):
                 self.configure()
                 self.lifecycle.manifest.write_text("stale manifest")
                 fail = RuntimeError("private failure details")
                 compose_results = [None, None, None]
-                if stage in ["config", "health", "nginx"]:
-                    compose_results[["config", "health", "nginx"].index(stage)] = fail
+                if stage in ["config", "lite_health", "seeder_health"]:
+                    compose_results[["config", "lite_health", "seeder_health"].index(stage)] = fail
                 with patch.object(server, "configure"), \
                         patch.object(server, "prepare_source", side_effect=fail if stage == "source" else None), \
                         patch.object(self.lifecycle, "compose", side_effect=compose_results), \
                         patch.object(self.lifecycle, "build_images", side_effect=fail if stage == "build" else None), \
-                        patch.object(server, "verify", side_effect=fail if stage == "verification" else None):
+                        patch.object(self.lifecycle, "wait_for_migrations", side_effect=fail if stage == "migrations" else None), \
+                        patch.object(server, "verify", side_effect=fail if stage == "verification" else None), \
+                        redirect_stdout(io.StringIO()):
                     with self.assertRaises(RuntimeError):
                         self.lifecycle.up()
                 self.assertFalse(self.lifecycle.manifest.exists())
@@ -196,7 +239,7 @@ class StartupTests(unittest.TestCase):
 
     def test_builds_at_most_two_images_at_once_and_skips_profiled_cli(self):
         model = {"services": {"admin": {"build": {}}, "api": {"build": {}},
-                              "identity": {"build": {}}, "web": {"image": "test"},
+                              "identity": {"build": {}}, "bitwarden": {"image": "test"},
                               "seeder-cli": {"build": {}, "profiles": ["tools"]}}}
         with patch.object(self.lifecycle, "compose", return_value=subprocess.CompletedProcess([], 0, stdout=json.dumps(model))) as compose:
             self.lifecycle.build_images()
