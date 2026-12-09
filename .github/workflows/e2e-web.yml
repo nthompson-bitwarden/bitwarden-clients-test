@@ -23,9 +23,9 @@ on:
         default: "FullyQualifiedName~e2e.Web.Tests"
         type: string
       FEATURE_FLAGS:
-        description: 'JSON object of feature flags for bitwarden/lite (e.g. {"flag-name": true})'
+        description: 'JSON object of feature flags for bitwarden/lite (e.g. {"flag-name": true}). Leave blank to match https://vault.bitwarden.com/api/config; any input overrides the states of all feature flags (pass {} for all flags off).'
         required: false
-        default: "{}"
+        default: ""
         type: string
 
 jobs:
@@ -106,7 +106,8 @@ jobs:
       - name: Start backend server
         env:
           E2E_SKIP_BUILD: "1"
-          E2E_FEATURE_FLAGS: ${{ inputs.FEATURE_FLAGS || '{}' }}
+          E2E_FEATURE_FLAGS: ${{ inputs.FEATURE_FLAGS }}
+          E2E_FEATURE_FLAGS_URL: "https://vault.bitwarden.com/api/config"
         run: ./e2e/Server/server.sh up
 
       - name: Install client dependencies
