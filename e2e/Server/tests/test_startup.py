@@ -43,6 +43,10 @@ class StartupTests(unittest.TestCase):
         self.assertIn("BW_DB_PROVIDER='postgresql'", (self.state / "lite.env").read_text())
         self.assertIn("BW_INSTALLATION_ID=", (self.state / "lite.env").read_text())
         self.assertNotIn("globalSettings__installation__id", (self.state / "lite.env").read_text())
+        self.assertIn(
+            "globalSettings__fido2__origins__6='chrome-extension://ndcjdkoblkmjmnapkmbolgcmphehfkao/'",
+            (self.state / "lite.env").read_text(),
+        )
 
     def test_repeated_configuration_preserves_credentials(self):
         self.configure()

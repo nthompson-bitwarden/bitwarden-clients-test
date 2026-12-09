@@ -79,7 +79,47 @@ public sealed class TestRuntimeTests
         Assert.That(File.Exists(Path.Combine(root, "server-calls")), Is.False);
     }
 
-    [TestCase(ClientKind.Browser)]
+    [Test]
+    public async Task BrowserOnlyReadsExistingManifestAndBuildWithoutDependenciesOrStartup()
+    {
+        File.Copy(Path.Combine(root, "manifest.json"), Path.Combine(root, "e2e/Server/.state/test-environment.json"));
+        Directory.CreateDirectory(Path.Combine(root, "apps/browser/build"));
+        File.WriteAllText(Path.Combine(root, "apps/browser/build/manifest.json"), "{}");
+        Directory.Delete(Path.Combine(root, "node_modules"));
+        var runtime = new TestRuntime(root);
+
+        var environment = await runtime.PrepareAsync(ClientKind.Browser);
+
+        Assert.That(environment.SeederApiUrl, Is.EqualTo("http://localhost:18092"));
+        Assert.That(File.Exists(Path.Combine(root, "server-calls")), Is.False);
+        Assert.That(File.Exists(Path.Combine(root, "build-calls")), Is.False);
+        Assert.That(Directory.Exists(runtime.Logs), Is.False);
+    }
+
+    [Test]
+    public void BrowserRequiresManuallySeededEnvironment()
+    {
+        var runtime = new TestRuntime(root);
+
+        var error = Assert.ThrowsAsync<InvalidOperationException>(() => runtime.PrepareAsync(ClientKind.Browser));
+
+        Assert.That(error!.Message, Does.Contain("./e2e/Server/server.sh up"));
+        Assert.That(File.Exists(Path.Combine(root, "server-calls")), Is.False);
+    }
+
+    [Test]
+    public void BrowserRequiresPreBuiltExtension()
+    {
+        File.Copy(Path.Combine(root, "manifest.json"), Path.Combine(root, "e2e/Server/.state/test-environment.json"));
+        var runtime = new TestRuntime(root);
+
+        var error = Assert.ThrowsAsync<InvalidOperationException>(() => runtime.PrepareAsync(ClientKind.Browser, "edge"));
+
+        Assert.That(error!.Message, Does.Contain("./e2e/Browser/build.sh edge"));
+        Assert.That(File.Exists(Path.Combine(root, "server-calls")), Is.False);
+        Assert.That(File.Exists(Path.Combine(root, "build-calls")), Is.False);
+    }
+
     [TestCase(ClientKind.Desktop)]
     public async Task WebPreparationDoesNotBypassManagedBackendVerification(ClientKind client)
     {
@@ -97,26 +137,9 @@ public sealed class TestRuntimeTests
     public async Task ConcurrentFixturesStartServerAndBuildEachClientOnce()
     {
         var runtime = new TestRuntime(root);
-        await Task.WhenAll(runtime.PrepareAsync(ClientKind.Browser), runtime.PrepareAsync(ClientKind.Desktop),
-            runtime.PrepareAsync(ClientKind.Browser));
+        await Task.WhenAll(runtime.PrepareAsync(ClientKind.Desktop), runtime.PrepareAsync(ClientKind.Desktop));
         Assert.That(File.ReadAllLines(Path.Combine(root, "server-calls")), Is.EqualTo(new[] { "up" }));
-        Assert.That(File.ReadAllLines(Path.Combine(root, "build-calls")), Is.EquivalentTo(new[] { "Browser", "Desktop" }));
-    }
-
-    [Test]
-    public async Task ExtensionBuildUsesSelectedBrowserAndRebuildsWhenTargetChanges()
-    {
-        //Arrange
-        File.WriteAllText(Path.Combine(root, "e2e/Browser/build.sh"), "echo \"$1\" >> build-calls\n");
-        var runtime = new TestRuntime(root);
-
-        //Act
-        await runtime.PrepareAsync(ClientKind.Browser, "firefox");
-        await runtime.PrepareAsync(ClientKind.Browser, "firefox");
-        await runtime.PrepareAsync(ClientKind.Browser, "edge");
-
-        //Assert
-        Assert.That(File.ReadAllLines(Path.Combine(root, "build-calls")), Is.EqualTo(new[] { "firefox", "edge" }));
+        Assert.That(File.ReadAllLines(Path.Combine(root, "build-calls")), Is.EqualTo(new[] { "Desktop" }));
     }
 
     [Test]
@@ -125,7 +148,7 @@ public sealed class TestRuntimeTests
         File.Copy(Path.Combine(root, "manifest.json"), Path.Combine(root, "e2e/Server/.state/test-environment.json"));
         File.WriteAllText(Path.Combine(root, "ready"), "");
         var runtime = new TestRuntime(root);
-        var environment = await runtime.PrepareAsync(ClientKind.Browser);
+        var environment = await runtime.PrepareAsync(ClientKind.Desktop);
         Assert.That(File.ReadAllLines(Path.Combine(root, "server-calls")), Is.EqualTo(new[] { "verify" }));
         Assert.That(environment.SeederApiUsername, Is.EqualTo("e2e"));
     }
@@ -142,13 +165,13 @@ public sealed class TestRuntimeTests
     [Test]
     public async Task FailedBuildIsReportedAndCanBeRetried()
     {
-        var script = Path.Combine(root, "e2e/Browser/build.sh");
+        var script = Path.Combine(root, "e2e/Desktop/build.sh");
         File.WriteAllText(script, "echo compiler-failed >&2; exit 7\n");
         var runtime = new TestRuntime(root);
-        Assert.ThrowsAsync<InvalidOperationException>(() => runtime.PrepareAsync(ClientKind.Browser));
-        Assert.That(File.ReadAllText(Path.Combine(runtime.Logs, "browser-build.log")), Does.Contain("compiler-failed"));
-        File.WriteAllText(script, "echo Browser >> build-calls\n");
-        await runtime.PrepareAsync(ClientKind.Browser);
+        Assert.ThrowsAsync<InvalidOperationException>(() => runtime.PrepareAsync(ClientKind.Desktop));
+        Assert.That(File.ReadAllText(Path.Combine(runtime.Logs, "desktop-build.log")), Does.Contain("compiler-failed"));
+        File.WriteAllText(script, "echo Desktop >> build-calls\n");
+        await runtime.PrepareAsync(ClientKind.Desktop);
         Assert.That(File.ReadAllLines(Path.Combine(root, "build-calls")), Has.Length.EqualTo(1));
     }
 

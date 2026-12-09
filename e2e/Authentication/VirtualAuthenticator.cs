@@ -5,7 +5,7 @@ using WebDriverBiDi;
 namespace e2e.Authentication;
 
 /// <summary>A Chromium virtual authenticator scoped to the current test's browsing target.</summary>
-internal sealed class VirtualAuthenticator(Page page) : IAsyncDisposable
+internal sealed class VirtualAuthenticator(Page page, bool enablePrf = false) : IAsyncDisposable
 {
     private string? session;
     private string? authenticatorId;
@@ -16,11 +16,18 @@ internal sealed class VirtualAuthenticator(Page page) : IAsyncDisposable
             new { context = page.Id }));
         session = JsonSerializer.SerializeToElement(response.AdditionalData).GetProperty("session").GetString();
         await SendAsync("WebAuthn.enable", new { enableUI = false });
-        var added = await SendAsync("WebAuthn.addVirtualAuthenticator", new
-        {
-            options = new { protocol = "ctap2", transport = "internal", hasResidentKey = true,
-                hasUserVerification = true, isUserVerified = true, automaticPresenceSimulation = true },
-        });
+        object options = enablePrf
+            ? new
+            {
+                protocol = "ctap2", ctap2Version = "ctap2_1", transport = "internal", hasResidentKey = true,
+                hasUserVerification = true, isUserVerified = true, hasPrf = true, automaticPresenceSimulation = true,
+            }
+            : new
+            {
+                protocol = "ctap2", transport = "internal", hasResidentKey = true,
+                hasUserVerification = true, isUserVerified = true, automaticPresenceSimulation = true,
+            };
+        var added = await SendAsync("WebAuthn.addVirtualAuthenticator", new { options });
         authenticatorId = added.GetProperty("authenticatorId").GetString();
     }
 

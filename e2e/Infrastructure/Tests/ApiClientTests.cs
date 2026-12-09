@@ -107,4 +107,69 @@ public sealed class ApiClientTests
         //Assert
         Assert.That(error!.Message, Is.EqualTo("Server API authentication returned no access token."));
     }
+
+    [Test]
+    public async Task SeederSessionReadsSequentialEmailCodesFromMailCatcher()
+    {
+        //Arrange
+        var userId = Guid.NewGuid().ToString("D");
+        var seederHandler = new StubHttpMessageHandler(async (request, _) =>
+        {
+            if (request.Method == HttpMethod.Delete)
+                return new HttpResponseMessage(HttpStatusCode.NoContent);
+            var body = await request.Content!.ReadAsStringAsync();
+            if (body.Contains("SingleUserScene", StringComparison.Ordinal))
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(JsonSerializer.Serialize(new
+                    {
+                        result = new { userId, decryptedKeyB64 = "a2V5", kdfIterations = 600000 },
+                        mangleMap = new Dictionary<string, string>(),
+                    })),
+                };
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(JsonSerializer.Serialize(new
+                {
+                    result = new { folderId = "f1", cipherId = "c1" },
+                    mangleMap = new Dictionary<string, string>(),
+                })),
+            };
+        });
+        var secondArrived = false;
+        string? accountEmail = null;
+        var mailHandler = new StubHttpMessageHandler((request, _) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (path == "/messages")
+            {
+                var items = new List<object>
+                {
+                    new { id = 1L, recipients = new[] { "<other@example.com>" } },
+                    new { id = 2L, recipients = new[] { $"<{accountEmail}>" } },
+                };
+                if (secondArrived)
+                    items.Add(new { id = 3L, recipients = new[] { $"<{accountEmail}>" } });
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(JsonSerializer.Serialize(items)) });
+            }
+            if (path == "/messages/2.plain")
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("To finish setting up two-step login, enter this verification code: 150864") });
+            if (path == "/messages/3.plain")
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("Your Bitwarden verification code is 849201") });
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        });
+        var seederClient = new SeederApiClient(new SeederApiSettings("https://seeder.test", "e2e", "pw"), seederHandler);
+        await using var session = new SeederSession(seederClient, "http://mail.test", mailHandler);
+        await session.ProvisionAsync();
+        accountEmail = session.Account.Email;
+
+        //Act
+        var firstCode = await session.GetEmailCodeAsync();
+        secondArrived = true;
+        var secondCode = await session.GetEmailCodeAsync();
+
+        //Assert
+        Assert.That(firstCode, Is.EqualTo("150864"));
+        Assert.That(secondCode, Is.EqualTo("849201"));
+    }
 }

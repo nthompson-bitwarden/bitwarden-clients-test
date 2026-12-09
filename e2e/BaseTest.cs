@@ -26,7 +26,7 @@ public abstract class BaseTest
     public async Task StartClientAsync()
     {
         await PrepareClientAsync();
-        Seeds = new SeederSession(new SeederApiClient(Server.SeederSettings));
+        Seeds = new SeederSession(new SeederApiClient(Server.SeederSettings), Server.MailUrl);
         await Seeds.ProvisionAsync();
         await LaunchClientAsync();
     }

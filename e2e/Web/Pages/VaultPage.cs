@@ -64,8 +64,19 @@ public sealed class VaultPage(Page page)
     {
         // The avatar trigger has no accessible name; scope it to the account-menu component.
         await page.Locate(new CssLocator("app-account-menu button")).ClickAsync();
+        // Web logout routes to /#/login and then triggers window.location.reload() via ProcessReloadService.
+        // Wait for the BiDi browsingContext.load event on this page before touching the DOM so script
+        // evaluation cannot race with the reload tearing down the old execution context.
+        var reloaded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var observer = page.Browser.Group.Driver.BrowsingContext.OnLoad.AddObserver(e =>
+        {
+            if (e.BrowsingContextId == page.Id)
+                reloaded.TrySetResult();
+        });
         await page.GetByText("Log out").ClickAsync();
+        await reloaded.Task.WaitAsync(TimeSpan.FromSeconds(30));
         await page.WaitForUrlAsync(new System.Text.RegularExpressions.Regex(@"/#/login(?:[?]|$)"));
+        await page.GetByLabel("Email address").WaitForAsync();
     }
 
     public async Task OpenSeededLoginAsync()

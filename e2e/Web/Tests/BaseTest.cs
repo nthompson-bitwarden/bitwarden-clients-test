@@ -48,7 +48,7 @@ public abstract class BaseTest : PageTest
     public async Task OpenWebAsync()
     {
         await PrepareClientAsync();
-        Seeds = new SeederSession(new SeederApiClient(Server.SeederSettings));
+        Seeds = new SeederSession(new SeederApiClient(Server.SeederSettings), Server.MailUrl);
         await Seeds.ProvisionAsync();
         await OpenSeededPageAsync();
     }

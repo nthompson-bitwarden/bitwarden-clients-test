@@ -5,7 +5,7 @@ namespace e2e.Infrastructure;
 
 public enum ClientKind { Browser, Desktop, Web }
 
-public sealed record SeededEnvironment(string ServerUrl, string SeederApiUrl, string SeederApiUsername, string SeederApiPassword)
+public sealed record SeededEnvironment(string ServerUrl, string SeederApiUrl, string SeederApiUsername, string SeederApiPassword, string? MailUrl = null)
 {
     public SeederApiSettings SeederSettings => new(SeederApiUrl, SeederApiUsername, SeederApiPassword);
 }
@@ -25,10 +25,16 @@ internal sealed class TestRuntime
 
     public async Task<SeededEnvironment> PrepareAsync(ClientKind client, string browserTarget = "chrome")
     {
-        if (client == ClientKind.Web)
+        if (client is ClientKind.Web or ClientKind.Browser)
         {
             if (!File.Exists(Manifest))
-                throw new InvalidOperationException($"Seeded environment manifest is missing: {Manifest}. Run ./e2e/Server/server.sh up before running Web tests.");
+                throw new InvalidOperationException($"Seeded environment manifest is missing: {Manifest}. Run ./e2e/Server/server.sh up before running {client} tests.");
+            if (client == ClientKind.Browser)
+            {
+                var browserManifest = Path.Combine(Root, "apps", "browser", "build", "manifest.json");
+                if (!File.Exists(browserManifest))
+                    throw new InvalidOperationException($"Browser extension build is missing: {browserManifest}. Run ./e2e/Browser/build.sh {browserTarget} before running Browser tests.");
+            }
             return await ReadEnvironmentAsync();
         }
 

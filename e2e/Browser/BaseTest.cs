@@ -11,7 +11,7 @@ public abstract class BaseTest : e2e.BaseTest
     protected override ClientKind Client => ClientKind.Browser;
     protected override string BrowserBuildTarget => SetupFixture.BuildTarget;
     protected string ExtensionId { get; private set; } = null!;
-    private string ExtensionPath => Path.Combine(RepositoryRoot, "apps", "browser", "build");
+    private string ExtensionPath => BrowserExtension.PrepareExtensionDirectory(RepositoryRoot, SetupFixture.Settings.Browser);
 
     protected override Task<BrowserGroup> LaunchAsync() => BrowserGroup.LaunchAsync(
         SetupFixture.CreateLauncher(ExtensionPath));
@@ -29,7 +29,12 @@ public abstract class BaseTest : e2e.BaseTest
         var origin = SetupFixture.Settings.Browser == BrowserKind.Firefox
             ? $"moz-extension://{SetupFixture.FirefoxExtensionHost}"
             : $"chrome-extension://{ExtensionId}";
-        await page.NavigateAsync($"{origin}/{popup}");
+        // Run inside the popout context so platformPopoutGuard(["linux"]) does not close and reopen the window.
+        var popupUrl = $"{origin}/{popup}?uilocation=popout";
+        // Configure storage from a non-routed extension page so PopupRouterCacheService does not cache /intro-carousel.
+        await page.NavigateAsync($"{origin}/notification/bar.html");
+        await BrowserTestState.ConfigureAsync(page, ServerUrl, Account);
+        await page.NavigateAsync(popupUrl);
         return page;
     }
 }
