@@ -10,11 +10,12 @@ from contextlib import contextmanager
 import fcntl
 import json
 import os
-import re
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
+import time
 import urllib.error
 
 from configure import configure
@@ -22,13 +23,11 @@ from verify import verify
 
 SERVER_REF = "9129efbd1531d5d8472345638efad7ef25a7337a"
 SOURCE_URL = "https://github.com/bitwarden/server.git"
-MUTATING_COMMANDS = {"up", "seed", "api", "down", "reset", "verify"}
+MUTATING_COMMANDS = {"up", "seed", "api", "down", "reset", "verify", "prepare-source"}
 REQUIRED_SOURCE_FILES = (
-    "src/Admin/Dockerfile", "src/Api/Dockerfile", "src/Identity/Dockerfile",
-    "src/Notifications/Dockerfile", "src/Events/Dockerfile", "src/Icons/Dockerfile",
-    "util/Attachments/Dockerfile", "bitwarden_license/src/Sso/Dockerfile",
-    "bitwarden_license/src/Scim/Dockerfile", "util/SeederApi/SeederApi.csproj",
-    "util/SeederUtility/SeederUtility.csproj", "util/RustSdk/RustSdk.csproj",
+    "util/SeederApi/SeederApi.csproj",
+    "util/SeederUtility/SeederUtility.csproj",
+    "util/RustSdk/RustSdk.csproj",
 )
 
 
@@ -40,10 +39,18 @@ def run(arguments, **kwargs):
     return subprocess.run(arguments, check=True, **kwargs)
 
 
+def skip_build():
+    return os.environ.get("E2E_SKIP_BUILD", "").strip().lower() in {"1", "true", "yes"}
+
+
 def preflight(command):
+    if command == "prepare-source":
+        if shutil.which("git") is None:
+            raise StartupError("Missing prerequisite: git. See e2e/Server/README.md.")
+        return
     tools = ["docker"]
-    if command == "up":
-        tools += ["git", "openssl"]
+    if command == "up" and not skip_build():
+        tools += ["git"]
     for tool in tools:
         if shutil.which(tool) is None:
             raise StartupError(f"Missing prerequisite: {tool}. See e2e/Server/README.md.")
@@ -52,8 +59,8 @@ def preflight(command):
         (["docker", "info", "--format", "{{.OSType}}/{{.Architecture}}"],
          "Docker is unavailable. Start Docker Desktop on macOS or the Docker daemon on Linux/WSL."),
     ]
-    if command in {"up", "api", "seed"}:
-        checks.append((["docker", "buildx", "version"], "Docker Buildx is required to build the server images."))
+    if (command == "up" and not skip_build()) or command in {"api", "seed"}:
+        checks.append((["docker", "buildx", "version"], "Docker Buildx is required to build the seeder images."))
     for arguments, failure in checks:
         try:
             result = run(arguments, capture_output=True, text=True, timeout=30)
@@ -133,6 +140,25 @@ class Server:
         for offset in range(0, len(services), 2):
             self.compose("build", *services[offset:offset + 2])
 
+    def wait_for_migrations(self, timeout=120):
+        print("Waiting for database migrations...", flush=True)
+        deadline = time.monotonic() + timeout
+        previous_count = None
+        query = 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAq -c "SELECT COUNT(*) FROM \\"__EFMigrationsHistory\\""'
+        while time.monotonic() < deadline:
+            try:
+                result = self.compose("exec", "-T", "db", "sh", "-c", query, capture_output=True, text=True)
+                raw = result.stdout.strip()
+                current_count = int(raw) if raw.isdigit() else 0
+            except subprocess.CalledProcessError:
+                current_count = 0
+            if current_count > 0 and current_count == previous_count:
+                print(f"Migrations complete ({current_count} applied).", flush=True)
+                return
+            previous_count = current_count
+            time.sleep(3)
+        raise StartupError("Timed out waiting for PostgreSQL migrations.")
+
     def up(self):
         # An unsuccessful reconfiguration must not leave a stale readiness manifest behind.
         self.manifest.unlink(missing_ok=True)
@@ -143,13 +169,17 @@ class Server:
             except (ValueError, KeyError, TypeError):
                 raise StartupError(
                     "Invalid server settings. Check settings.json (or first-run environment overrides): "
-                    "use distinct valid ports, an installation UUID, and nonempty credentials/image settings.") from None
-            prepare_source(self.state)
+                    "use distinct valid ports, an installation UUID, valid E2E_FEATURE_FLAGS JSON, "
+                    "and nonempty credentials/image settings.") from None
+            build_skipped = skip_build()
+            if not build_skipped:
+                prepare_source(self.state)
             self.compose("config", "--quiet")
-            self.build_images()
-            self.compose("up", "--detach", "--no-build", "--wait", "--wait-timeout", "600")
-            # nginx resolves service names at startup; refresh after containers change addresses.
-            self.compose("up", "--detach", "--no-deps", "--force-recreate", "--wait", "--wait-timeout", "120", "nginx")
+            if not build_skipped:
+                self.build_images()
+            self.compose("up", "--detach", "--no-build", "--wait", "--wait-timeout", "600", "db", "mail", "bitwarden")
+            self.wait_for_migrations()
+            self.compose("up", "--detach", "--no-build", "--wait", "--wait-timeout", "180", "seeder-api")
             print("Verifying Seeder provisioning, login, sync, and cleanup...", flush=True)
             verify(self.candidate)
             self.candidate.replace(self.manifest)
@@ -160,6 +190,9 @@ class Server:
     def execute(self, command, arguments):
         if command == "up":
             self.up()
+            return
+        if command == "prepare-source":
+            prepare_source(self.state)
             return
         if not (self.state / "compose.env").is_file():
             raise StartupError("No local server installation. Run server.sh up first.")
@@ -192,18 +225,19 @@ def main(argv=None):
         description="Build and manage the isolated local e2e server. See e2e/Server/README.md.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""Commands:
-  up       Fetch source, build, migrate, start, and verify (default)
-  seed     Run explicit SeederUtility arguments
-  api      Build and start the Seeder API
-  down     Stop the stack, preserving test data
-  reset    Stop and DELETE this project's database and vault volumes
-  status   Show containers
-  verify   Verify temporary provisioning, login, sync, and cleanup
-  logs     Follow logs, optionally restricted to named services
-  config   Print the Compose model, INCLUDING LOCAL SECRETS
-  help     Show this help""")
+  up              Fetch source, pull/build, migrate, start, and verify (default)
+  prepare-source  Fetch only the pinned server source checkout
+  seed            Run explicit SeederUtility arguments
+  api             Build and start the Seeder API
+  down            Stop the stack, preserving test data
+  reset           Stop and DELETE this project's database and vault volumes
+  status          Show containers
+  verify          Verify temporary provisioning, login, sync, and cleanup
+  logs            Follow logs, optionally restricted to named services
+  config          Print the Compose model, INCLUDING LOCAL SECRETS
+  help            Show this help""")
     parser.add_argument("command", nargs="?", default="up",
-                        choices=["up", "seed", "api", "down", "reset", "status", "verify", "logs", "config", "help"])
+                        choices=["up", "prepare-source", "seed", "api", "down", "reset", "status", "verify", "logs", "config", "help"])
     parser.add_argument("arguments", nargs=argparse.REMAINDER, help="Seeder CLI arguments or log service names")
     args = parser.parse_args(argv)
     if args.command == "help":
@@ -225,7 +259,7 @@ def main(argv=None):
         print(str(error), file=sys.stderr)
         return 1
     except urllib.error.HTTPError as error:
-        print(f"Server verification failed: HTTP {error.code}. Check api, identity, and seeder-api logs, then rerun up.", file=sys.stderr)
+        print(f"Server verification failed: HTTP {error.code} at {error.url}", file=sys.stderr)
         return 1
     except urllib.error.URLError:
         print("Cannot reach the server for verification. Check server.sh status and logs, then rerun up.", file=sys.stderr)

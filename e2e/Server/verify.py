@@ -35,7 +35,7 @@ def verify(manifest):
     seeder = settings["seederApiUrl"]
     auth = f"{settings['seederApiUsername']}:{settings['seederApiPassword']}"
     play_id = "e2e-smoke-" + uuid.uuid4().hex
-    email = f"{play_id}@example.com"
+    email = f"smoke-{uuid.uuid4().hex[:16]}@example.com"
     password = "E2e-" + secrets.token_hex(24) + "!"
 
     def seed(template, arguments):

@@ -4,15 +4,44 @@ import json
 import os
 from pathlib import Path
 import secrets
-import subprocess
 import sys
 import uuid
+
+DEFAULT_LITE_IMAGE = (
+    "ghcr.io/bitwarden/lite@"
+    "sha256:89c1844364fa6fe09e145e73b035c0e01d6194d317fb10853e30bc672a4648fb"
+)
 
 
 def write_env(path, values):
     # Compose's env-file parser supports single-quoted literal values.
     path.write_text("".join(f"{key}='{str(value).replace(chr(39), chr(92) + chr(39))}'\n"
                             for key, value in values.items()))
+    path.chmod(0o600)
+
+
+def write_flags_env(path, raw_json):
+    if not raw_json or not raw_json.strip():
+        path.write_text("")
+        path.chmod(0o600)
+        return
+    parsed = json.loads(raw_json)
+    if not isinstance(parsed, dict):
+        raise ValueError("E2E_FEATURE_FLAGS must be a JSON object")
+    lines = []
+    for key, value in parsed.items():
+        if not isinstance(key, str) or not key.strip() or any(c in key for c in "=\r\n"):
+            raise ValueError(f"Invalid feature flag key: {key!r}")
+        if isinstance(value, bool):
+            formatted = "true" if value else "false"
+        elif isinstance(value, (int, float, str)):
+            formatted = str(value)
+        else:
+            raise ValueError(f"Invalid feature flag value for {key!r}")
+        if any(c in formatted for c in "\r\n"):
+            raise ValueError(f"Invalid feature flag value for {key!r}")
+        lines.append(f"Features__FlagValues__{key}={formatted}\n")
+    path.write_text("".join(lines))
     path.chmod(0o600)
 
 
@@ -27,15 +56,19 @@ def configure(state):
             "E2E_SERVER_PORT": os.environ.get("E2E_SERVER_PORT", "18090"),
             "E2E_MAIL_PORT": os.environ.get("E2E_MAIL_PORT", "18091"),
             "E2E_SEEDER_PORT": os.environ.get("E2E_SEEDER_PORT", "18092"),
-            "E2E_WEB_IMAGE": os.environ.get("E2E_WEB_IMAGE", "ghcr.io/bitwarden/web:2026.9.0"),
+            "E2E_LITE_IMAGE": os.environ.get("E2E_LITE_IMAGE", DEFAULT_LITE_IMAGE),
+            "E2E_DB_DATABASE": os.environ.get("E2E_DB_DATABASE", "bitwarden_vault"),
+            "E2E_DB_USERNAME": os.environ.get("E2E_DB_USERNAME", "bitwarden"),
             "E2E_DB_PASSWORD": "E2e!" + secrets.token_hex(24),
             "E2E_SEEDER_API_PASSWORD": secrets.token_hex(32),
-            "identity_password": secrets.token_hex(32),
             "installation_id": os.environ.get("BW_INSTALLATION_ID", str(uuid.uuid4())),
             "installation_key": os.environ.get("BW_INSTALLATION_KEY", secrets.token_hex(32)),
             "internal_key": secrets.token_hex(32),
         }
     settings.setdefault("E2E_WEB_PORT", os.environ.get("E2E_WEB_PORT", "18080"))
+    settings.setdefault("E2E_LITE_IMAGE", os.environ.get("E2E_LITE_IMAGE", DEFAULT_LITE_IMAGE))
+    settings.setdefault("E2E_DB_DATABASE", os.environ.get("E2E_DB_DATABASE", "bitwarden_vault"))
+    settings.setdefault("E2E_DB_USERNAME", os.environ.get("E2E_DB_USERNAME", "bitwarden"))
     ports = ("E2E_SERVER_PORT", "E2E_MAIL_PORT", "E2E_SEEDER_PORT", "E2E_WEB_PORT")
     for key in ports:
         if not 1 <= int(settings[key]) <= 65535:
@@ -43,38 +76,44 @@ def configure(state):
     if len({int(settings[key]) for key in ports}) != len(ports):
         raise ValueError("Server, mail, Seeder API, and development Web ports must differ")
     uuid.UUID(settings["installation_id"])
-    for key in ("E2E_DB_PASSWORD", "E2E_SEEDER_API_PASSWORD", "identity_password",
-                "installation_key", "internal_key", "E2E_WEB_IMAGE"):
+    for key in ("E2E_DB_PASSWORD", "E2E_DB_USERNAME", "E2E_DB_DATABASE",
+                "E2E_SEEDER_API_PASSWORD", "installation_key", "internal_key", "E2E_LITE_IMAGE"):
         if not isinstance(settings[key], str) or not settings[key].strip() or any(c in settings[key] for c in "\r\n"):
             raise ValueError(f"Invalid {key}")
     settings_path.write_text(json.dumps(settings, indent=2) + "\n")
     settings_path.chmod(0o600)
 
-    identity = state / "identity"
-    identity.mkdir(exist_ok=True)
-    if not (identity / "identity.pfx").exists():
-        cert_env = dict(os.environ, E2E_CERT_PASSWORD=settings["identity_password"])
-        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-sha256",
-                        "-nodes", "-days", "3650", "-subj", "/CN=E2E IdentityServer",
-                        "-keyout", str(identity / "identity.key"),
-                        "-out", str(identity / "identity.crt")], check=True, capture_output=True)
-        subprocess.run(["openssl", "pkcs12", "-export", "-out", str(identity / "identity.pfx"),
-                        "-inkey", str(identity / "identity.key"), "-in", str(identity / "identity.crt"),
-                        "-passout", "env:E2E_CERT_PASSWORD"], env=cert_env, check=True)
-        # Upstream entrypoints drop privileges; only the private .state parent is host-accessible.
-        (identity / "identity.pfx").chmod(0o644)
-        (identity / "identity.key").unlink()
-
     url = f"http://localhost:{settings['E2E_SERVER_PORT']}"
     web_url = f"https://localhost:{settings['E2E_WEB_PORT']}"
-    common = {
-        "ASPNETCORE_ENVIRONMENT": "Production",
-        "globalSettings__selfHosted": "true",
-        "globalSettings__databaseProvider": "sqlServer",
-        "globalSettings__sqlServer__connectionString":
-            f"Server=mssql;Database=vault;User Id=sa;Password={settings['E2E_DB_PASSWORD']};TrustServerCertificate=true",
+    shared = {
+        "globalSettings__internalIdentityKey": settings["internal_key"],
+        "globalSettings__oidcIdentityClientKey": settings["internal_key"],
+        "globalSettings__duo__aKey": settings["internal_key"],
+        "globalSettings__testPlayIdTrackingEnabled": "true",
+        "globalSettings__enableCloudCommunication": "false",
+    }
+    lite = {
+        **shared,
+        "BW_DOMAIN": f"localhost:{settings['E2E_SERVER_PORT']}",
+        "BW_ENABLE_SSL": "false",
+        "BACKUP_DB": "0",
+        "BW_DB_PROVIDER": "postgresql",
+        "BW_DB_SERVER": "db",
+        "BW_DB_PORT": "5432",
+        "BW_DB_DATABASE": settings["E2E_DB_DATABASE"],
+        "BW_DB_USERNAME": settings["E2E_DB_USERNAME"],
+        "BW_DB_PASSWORD": settings["E2E_DB_PASSWORD"],
+        "BW_INSTALLATION_ID": settings["installation_id"],
+        "BW_INSTALLATION_KEY": settings["installation_key"],
+        "BW_ENABLE_EVENTS": "true",
+        "globalSettings__mail__replyToEmail": "e2e@example.com",
+        "globalSettings__mail__smtp__host": "mail",
+        "globalSettings__mail__smtp__port": "1025",
+        "globalSettings__mail__smtp__ssl": "false",
+        "globalSettings__disableUserRegistration": "false",
+        "globalSettings__pushRelayBaseUri": "",
         "globalSettings__baseServiceUri__vault": web_url,
-        # The development vault and the released vault use the same localhost relying party.
+        # The development vault and bitwarden/lite use the same localhost relying party.
         "globalSettings__fido2__origins__0": url,
         "globalSettings__fido2__origins__1": web_url,
         # Preserve the extension origins included by the upstream default FIDO configuration.
@@ -82,32 +121,26 @@ def configure(state):
         "globalSettings__fido2__origins__3": "chrome-extension://hccnnhgbibccigepcmlgppchkpfdophk/",
         "globalSettings__fido2__origins__4": "chrome-extension://jbkfoedolllekgbhcbcoahefnbanhhlh/",
         "globalSettings__fido2__origins__5": "chrome-extension://ccnckbpmaceehanjmeomladnmlffdjgn/",
+    }
+    seeder = {
+        **shared,
+        "globalSettings__selfHosted": "true",
+        "globalSettings__databaseProvider": "postgresql",
+        "globalSettings__postgreSql__connectionString": (
+            f"Host=db;Port=5432;Database={settings['E2E_DB_DATABASE']};"
+            f"Username={settings['E2E_DB_USERNAME']};Password={settings['E2E_DB_PASSWORD']}"
+        ),
+        "globalSettings__dataProtection__directory": "/etc/bitwarden/data-protection",
         "globalSettings__installation__id": settings["installation_id"],
         "globalSettings__installation__key": settings["installation_key"],
-        "globalSettings__identityServer__certificatePassword": settings["identity_password"],
-        "globalSettings__identityServer__certificateLocation": "/etc/bitwarden/identity/identity.pfx",
-        "globalSettings__dataProtection__directory": "/etc/bitwarden/core/aspnet-dataprotection",
-        "globalSettings__internalIdentityKey": settings["internal_key"],
-        "globalSettings__oidcIdentityClientKey": settings["internal_key"],
-        "globalSettings__duo__aKey": settings["internal_key"],
-        "globalSettings__mail__replyToEmail": "e2e@example.com",
-        "globalSettings__mail__smtp__host": "mail",
-        "globalSettings__mail__smtp__port": "1025",
-        "globalSettings__mail__smtp__ssl": "false",
-        "globalSettings__disableUserRegistration": "false",
-        "globalSettings__testPlayIdTrackingEnabled": "true",
-        "globalSettings__enableCloudCommunication": "false",
-        "globalSettings__pushRelayBaseUri": "",
-        "globalSettings__attachment__baseUrl": f"{url}/attachments",
-        "globalSettings__send__baseUrl": f"{url}/send",
     }
-    # Keep backend endpoints independent of the manually started HTTPS development vault.
-    for service in ("api", "identity", "admin", "notifications", "sso", "scim"):
-        common[f"globalSettings__baseServiceUri__{service}"] = f"{url}/{service}"
     # Development appsettings otherwise select Azurite for CLI/API attachments.
     for service in ("attachment", "send", "organizationReport", "storage", "events", "notifications"):
-        common[f"globalSettings__{service}__connectionString"] = ""
-    write_env(state / "server.env", common)
+        seeder[f"globalSettings__{service}__connectionString"] = ""
+
+    write_env(state / "lite.env", lite)
+    write_env(state / "server.env", seeder)
+    write_flags_env(state / "flags.env", os.environ.get("E2E_FEATURE_FLAGS", ""))
     write_env(state / "compose.env", {key: value for key, value in settings.items() if key.startswith("E2E_")})
     manifest = {
         "serverUrl": url,
